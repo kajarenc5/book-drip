@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import re
 from dataclasses import dataclass, field
 
@@ -22,6 +23,16 @@ from onechapter.ingest.textutil import (
 
 MIN_CHAPTER_WORDS = 20
 MAX_SPLIT_CHAPTERS = 2_000
+MAX_DAILY_CHAPTER_CHARS = 3_600
+MAX_SPLIT_PART_CHARS = 3_400
+_DP_MAX_PARAGRAPHS = 250
+
+PART_SUFFIX_RE = re.compile(
+    r"\s*\((?:часть|part)\s+(\d+)/(\d+)\)\s*$",
+    re.IGNORECASE,
+)
+_SENTENCE_BREAK_RE = re.compile(r'(?<=[.!?…»"])\s+')
+_CYRILLIC_RE = re.compile(r"[\u0400-\u04FF]")
 
 
 @dataclass
@@ -88,11 +99,265 @@ def _enforce_max_chapters(result: SplitResult) -> SplitResult:
     return result
 
 
-def split_extracted(book: ExtractedBook) -> SplitResult:
+def parse_part_title(title: str) -> tuple[str, int | None, int | None]:
+    """Return (base_title, part_num, total_parts) if title has a '(часть X/Y)' or '(Part X/Y)' suffix."""
+    match = PART_SUFFIX_RE.search(title or "")
+    if not match:
+        return (title or "").strip(), None, None
+    base = (title[: match.start()]).strip()
+    return base, int(match.group(1)), int(match.group(2))
+
+
+def _format_part_title(title: str, part_num: int, total_parts: int, *, language: str | None) -> str:
+    is_ru = bool((language or "").lower().startswith("ru") or _CYRILLIC_RE.search(title))
+    suffix = f" (часть {part_num}/{total_parts})" if is_ru else f" (Part {part_num}/{total_parts})"
+    cleaned = squeeze(title) or f"Section {part_num}"
+    max_base = max(1, MAX_METADATA_CHARS - len(suffix))
+    if len(cleaned) > max_base:
+        cleaned = cleaned[:max_base].rstrip()
+    return f"{cleaned}{suffix}"
+
+
+def _split_oversized_paragraph(para: str, max_chars: int) -> list[str]:
+    """Split a single paragraph exceeding max_chars along sentence (or word) boundaries."""
+    cleaned = para.strip()
+    if len(cleaned) <= max_chars:
+        return [cleaned] if cleaned else []
+
+    raw_sentences = [s.strip() for s in _SENTENCE_BREAK_RE.split(cleaned) if s.strip()]
+    units: list[str] = []
+    for sent in raw_sentences:
+        if len(sent) <= max_chars:
+            units.append(sent)
+            continue
+        words = sent.split()
+        cur_words: list[str] = []
+        cur_len = 0
+        for w in words:
+            add = len(w) + (1 if cur_words else 0)
+            if cur_words and cur_len + add > max_chars:
+                units.append(" ".join(cur_words))
+                cur_words = [w]
+                cur_len = len(w)
+            else:
+                cur_words.append(w)
+                cur_len += add
+        if cur_words:
+            units.append(" ".join(cur_words))
+
+    if len(units) <= 1:
+        return [cleaned[i : i + max_chars].strip() for i in range(0, len(cleaned), max_chars) if cleaned[i : i + max_chars].strip()]
+
+    total = sum(len(u) for u in units) + max(0, len(units) - 1)
+    k = max(2, math.ceil(total / max_chars))
+    target = total / k
+    chunks: list[str] = []
+    cur: list[str] = []
+    cur_len = 0
+    for idx, unit in enumerate(units):
+        add = len(unit) + (1 if cur else 0)
+        rem_parts = k - len(chunks) - 1
+        rem_units = len(units) - idx
+        if cur and (
+            cur_len + add > max_chars
+            or (rem_parts > 0 and cur_len + add / 2 > target and rem_units > rem_parts)
+        ):
+            chunks.append(" ".join(cur))
+            cur = [unit]
+            cur_len = len(unit)
+        else:
+            cur.append(unit)
+            cur_len += add
+    if cur:
+        chunks.append(" ".join(cur))
+    return chunks
+
+
+def _partition_paragraphs_dp(paras: list[str], max_part_chars: int) -> list[str]:
+    """Partition paragraphs into the minimum number of balanced parts <= max_part_chars."""
+    n = len(paras)
+    if n <= 1:
+        return paras
+    pref = [0] * (n + 1)
+    for i, p in enumerate(paras):
+        pref[i + 1] = pref[i] + len(p)
+
+    def span_len(i: int, j: int) -> int:
+        return (pref[j] - pref[i]) + 2 * (j - i - 1)
+
+    total = span_len(0, n)
+    k_min = max(2, math.ceil(total / max_part_chars))
+    inf = float("inf")
+
+    for k in range(k_min, n + 1):
+        target = total / k
+        dp = [[inf] * (n + 1) for _ in range(k + 1)]
+        prev = [[-1] * (n + 1) for _ in range(k + 1)]
+        dp[0][0] = 0.0
+        for parts_used in range(1, k + 1):
+            max_end = n - (k - parts_used)
+            for end in range(parts_used, max_end + 1):
+                best = inf
+                best_start = -1
+                for start in range(end - 1, parts_used - 2, -1):
+                    seg_len = span_len(start, end)
+                    if seg_len > max_part_chars and (end - start) > 1:
+                        break
+                    prev_cost = dp[parts_used - 1][start]
+                    if prev_cost == inf:
+                        continue
+                    cost = prev_cost + (seg_len - target) ** 2
+                    if cost < best:
+                        best = cost
+                        best_start = start
+                dp[parts_used][end] = best
+                prev[parts_used][end] = best_start
+        if dp[k][n] < inf:
+            cuts: list[tuple[int, int]] = []
+            cur = n
+            for parts_used in range(k, 0, -1):
+                st = prev[parts_used][cur]
+                cuts.append((st, cur))
+                cur = st
+            cuts.reverse()
+            return ["\n\n".join(paras[st:en]) for st, en in cuts]
+    return paras
+
+
+def _partition_paragraphs_greedy(paras: list[str], max_part_chars: int) -> list[str]:
+    """Linear-time balanced paragraph partition fallback for chapters with many paragraphs."""
+    n = len(paras)
+    if n <= 1:
+        return paras
+    total = sum(len(p) for p in paras) + 2 * (n - 1)
+    k = max(2, math.ceil(total / max_part_chars))
+    while k <= n:
+        target = total / k
+        parts: list[str] = []
+        cur: list[str] = []
+        cur_len = 0
+        for idx, p in enumerate(paras):
+            add = len(p) + (2 if cur else 0)
+            rem_parts = k - len(parts) - 1
+            rem_paras = n - idx
+            if cur and (
+                cur_len + add > max_part_chars
+                or (rem_parts > 0 and cur_len + add / 2 > target and rem_paras > rem_parts)
+            ):
+                parts.append("\n\n".join(cur))
+                cur = [p]
+                cur_len = len(p)
+            else:
+                cur.append(p)
+                cur_len += add
+        if cur:
+            parts.append("\n\n".join(cur))
+        if len(parts) <= k and all(
+            len(part) <= max_part_chars or "\n\n" not in part for part in parts
+        ):
+            return parts
+        k += 1
+    return paras
+
+
+def split_chapter_body(
+    body: str,
+    *,
+    max_chapter_chars: int = MAX_DAILY_CHAPTER_CHARS,
+    max_part_chars: int = MAX_SPLIT_PART_CHARS,
+) -> list[str]:
+    """Keep short/medium chapters intact; split large chapters into balanced daily parts."""
+    cleaned = body.strip()
+    if not cleaned or len(cleaned) <= max_chapter_chars:
+        return [cleaned] if cleaned else []
+
+    raw_paras = [p.strip() for p in re.split(r"\n\n+", cleaned) if p.strip()]
+    units: list[str] = []
+    for para in raw_paras:
+        if len(para) > max_part_chars:
+            units.extend(_split_oversized_paragraph(para, max_part_chars))
+        else:
+            units.append(para)
+
+    if len(units) <= 1:
+        return [cleaned]
+    if len(units) <= _DP_MAX_PARAGRAPHS:
+        return _partition_paragraphs_dp(units, max_part_chars)
+    return _partition_paragraphs_greedy(units, max_part_chars)
+
+
+def split_long_chapters(
+    result: SplitResult,
+    *,
+    max_chapter_chars: int | None = MAX_DAILY_CHAPTER_CHARS,
+    max_part_chars: int | None = None,
+) -> SplitResult:
+    """Split only oversized chapters across consecutive days while keeping normal chapters intact."""
+    if max_chapter_chars is None or max_chapter_chars <= 0:
+        return result
+    effective_max_part = (
+        max_part_chars
+        if max_part_chars is not None and max_part_chars > 0
+        else min(MAX_SPLIT_PART_CHARS, max_chapter_chars)
+    )
+    expanded: list[ChapterDraft] = []
+    for ch in result.chapters:
+        parts = split_chapter_body(
+            ch.body,
+            max_chapter_chars=max_chapter_chars,
+            max_part_chars=effective_max_part,
+        )
+        if len(parts) <= 1:
+            expanded.append(
+                ChapterDraft(
+                    index=len(expanded),
+                    title=ch.title,
+                    body=ch.body,
+                    part=ch.part,
+                    source=ch.source,
+                    notes=list(ch.notes),
+                )
+            )
+            continue
+        total_parts = len(parts)
+        for part_num, part_body in enumerate(parts, start=1):
+            expanded.append(
+                ChapterDraft(
+                    index=len(expanded),
+                    title=_format_part_title(
+                        ch.title,
+                        part_num,
+                        total_parts,
+                        language=result.language,
+                    ),
+                    body=part_body,
+                    part=ch.part,
+                    source=ch.source,
+                    notes=list(ch.notes) if part_num == 1 else [],
+                )
+            )
+    return SplitResult(
+        title=result.title,
+        author=result.author,
+        profile=result.profile,
+        chapters=expanded,
+        skipped=list(result.skipped),
+        language=result.language,
+        slug=result.slug,
+    )
+
+
+def split_extracted(
+    book: ExtractedBook,
+    *,
+    max_chapter_chars: int | None = MAX_DAILY_CHAPTER_CHARS,
+) -> SplitResult:
     if tarasov.looks_like_tarasov(book.filename, book.text):
         result = split_tarasov(book)
         if len(result.chapters) >= 20:
-            return _enforce_max_chapters(result)
+            return _enforce_max_chapters(
+                split_long_chapters(result, max_chapter_chars=max_chapter_chars)
+            )
     if gosudar.looks_like_gosudar(
         book.filename,
         book.text,
@@ -101,7 +366,9 @@ def split_extracted(book: ExtractedBook) -> SplitResult:
     ):
         result = split_gosudar(book)
         if len(result.chapters) >= 20:
-            return _enforce_max_chapters(result)
+            return _enforce_max_chapters(
+                split_long_chapters(result, max_chapter_chars=max_chapter_chars)
+            )
     if art_of_war.looks_like_art_of_war(
         book.filename,
         book.text,
@@ -110,8 +377,12 @@ def split_extracted(book: ExtractedBook) -> SplitResult:
     ):
         result = split_art_of_war(book)
         if len(result.chapters) >= 10:
-            return _enforce_max_chapters(result)
-    return _enforce_max_chapters(split_generic(book))
+            return _enforce_max_chapters(
+                split_long_chapters(result, max_chapter_chars=max_chapter_chars)
+            )
+    return _enforce_max_chapters(
+        split_long_chapters(split_generic(book), max_chapter_chars=max_chapter_chars)
+    )
 
 
 def _match_section(

@@ -22,11 +22,17 @@ from onechapter.ingest.extract import (
     extract_path,
     validate_source_file,
 )
-from onechapter.ingest.split import ChapterDraft, SplitResult, split_extracted
+from onechapter.ingest.split import (
+    ChapterDraft,
+    SplitResult,
+    parse_part_title,
+    split_extracted,
+)
 from onechapter.ingest.textutil import detect_language, slugify, slugify_ascii, squeeze
 from onechapter.reading import (
     ChapterView,
     PlanState,
+    add_days,
     is_valid_timezone,
     normalize_hhmm,
     plan_state,
@@ -354,6 +360,62 @@ def _insert_chapters(book, split: SplitResult) -> None:
     )
 
 
+def _realign_plans_after_reprocess(
+    book,
+    *,
+    old_total: int,
+    new_total: int,
+    old_pos_to_new_range: dict[int, tuple[int, int]],
+) -> None:
+    """Shift active/paused plan start dates so readers neither re-read nor skip chapters on reprocess."""
+    from onechapter.reader.models import Delivery, Plan
+
+    if old_total <= 0 or new_total <= 0 or not old_pos_to_new_range:
+        return
+    shifted = old_total != new_total or any(
+        old_pos != new_start or old_pos != new_end
+        for old_pos, (new_start, new_end) in old_pos_to_new_range.items()
+    )
+    if not shifted:
+        return
+
+    plans = Plan.objects.select_related("reader").filter(
+        book=book,
+        status__in=["active", "paused"],
+        started_on__isnull=False,
+    )
+    for plan in plans:
+        old_state = plan_state(plan, old_total)
+        old_pos = old_state.unlocked_through
+        if old_pos < 0 or old_state.started_on is None:
+            continue
+
+        if old_state.finished:
+            delta = max(0, (new_total - 1) - old_state.elapsed_days)
+        else:
+            mapped = old_pos_to_new_range.get(old_pos)
+            if mapped is None:
+                prev_keys = [p for p in old_pos_to_new_range if p < old_pos]
+                if prev_keys:
+                    prev_end = old_pos_to_new_range[max(prev_keys)][1]
+                    fallback = min(new_total - 1, prev_end + 1)
+                else:
+                    fallback = 0
+                mapped = (fallback, fallback)
+            new_start, new_end = mapped
+            delivered_current = Delivery.objects.filter(
+                plan=plan,
+                local_date__gte=old_state.started_on,
+                chapter_position=old_pos,
+            ).exists()
+            target_pos = new_end if delivered_current else new_start
+            delta = target_pos - old_pos
+
+        if delta != 0:
+            plan.started_on = add_days(old_state.started_on, -delta)
+            plan.save(update_fields=["started_on"])
+
+
 def _replace_book_in_place(
     book,
     split: SplitResult,
@@ -363,7 +425,7 @@ def _replace_book_in_place(
     source_sha256: str | None = None,
     s3_key: str | None = None,
 ) -> None:
-    """Update a book and its chapters in place by chapter_key so Chapter IDs and Reflections survive."""
+    """Update a book and its chapters in place by chapter_key so Chapter IDs, Reflections, and Plans survive."""
     from onechapter.reader.models import Chapter, Reflection
 
     book.title = split.title
@@ -379,12 +441,19 @@ def _replace_book_in_place(
         book.s3_key = s3_key or None
     book.save()
 
-    existing_chapters = list(Chapter.objects.filter(book=book))
+    existing_chapters = list(Chapter.objects.filter(book=book).order_by("position"))
+    old_total = len(existing_chapters)
+    old_pos_by_id = {ch.id: ch.position for ch in existing_chapters}
     by_key = {ch.chapter_key: ch for ch in existing_chapters}
     by_hash: dict[str, list[Chapter]] = {}
+    old_by_base_key: dict[str, list[Chapter]] = {}
     for ch in existing_chapters:
         if ch.content_sha256:
             by_hash.setdefault(ch.content_sha256, []).append(ch)
+        old_base_title, _, _ = parse_part_title(ch.title)
+        old_base_key = slugify(old_base_title)
+        if old_base_key:
+            old_by_base_key.setdefault(old_base_key, []).append(ch)
 
     # Shift existing positions and chapter_keys out of the target range inside the
     # transaction to avoid temporary unique constraint collisions when reordering or renaming.
@@ -397,12 +466,20 @@ def _replace_book_in_place(
     kept_ids: set[int] = set()
     final_chapters_by_key: dict[str, Chapter] = {}
     final_chapters_by_id: dict[int, Chapter] = {}
+    old_pos_new_positions: dict[int, list[int]] = {}
 
     for draft, chapter_key, content_hash in keyed:
+        base_title, part_num, _ = parse_part_title(draft.title)
+        base_key = slugify(base_title) if part_num is not None else ""
+
         matched = by_key.get(chapter_key)
         if matched is None or matched.id in kept_ids:
             candidates = [c for c in by_hash.get(content_hash, []) if c.id not in kept_ids]
             matched = candidates[0] if candidates else None
+        if (matched is None or matched.id in kept_ids) and part_num == 1 and base_key:
+            parent_old = by_key.get(base_key)
+            if parent_old is not None and parent_old.id not in kept_ids:
+                matched = parent_old
 
         if matched is not None:
             matched.position = draft.index
@@ -416,6 +493,7 @@ def _replace_book_in_place(
             kept_ids.add(matched.id)
             final_chapters_by_key[chapter_key] = matched
             final_chapters_by_id[matched.id] = matched
+            old_pos_new_positions.setdefault(old_pos_by_id[matched.id], []).append(draft.index)
         else:
             created = Chapter.objects.create(
                 book=book,
@@ -430,6 +508,22 @@ def _replace_book_in_place(
             kept_ids.add(created.id)
             final_chapters_by_key[chapter_key] = created
             final_chapters_by_id[created.id] = created
+            if part_num is not None and base_key:
+                parent_old = by_key.get(base_key)
+                if parent_old is not None:
+                    old_pos_new_positions.setdefault(old_pos_by_id[parent_old.id], []).append(
+                        draft.index
+                    )
+                else:
+                    for old_part in old_by_base_key.get(base_key, ()):
+                        old_pos_new_positions.setdefault(old_pos_by_id[old_part.id], []).append(
+                            draft.index
+                        )
+            elif chapter_key in old_by_base_key:
+                for old_part in old_by_base_key[chapter_key]:
+                    old_pos_new_positions.setdefault(old_pos_by_id[old_part.id], []).append(
+                        draft.index
+                    )
 
     # Remove chapters that no longer exist in the split; Reflection.chapter uses
     # ON DELETE SET NULL so reflections remain intact with their snapshots.
@@ -447,6 +541,18 @@ def _replace_book_in_place(
         if target_ch is not None and ref.chapter_id != target_ch.id:
             ref.chapter = target_ch
             ref.save(update_fields=["chapter"])
+
+    old_pos_to_new_range = {
+        old_pos: (min(positions), max(positions))
+        for old_pos, positions in old_pos_new_positions.items()
+        if positions
+    }
+    _realign_plans_after_reprocess(
+        book,
+        old_total=old_total,
+        new_total=len(keyed),
+        old_pos_to_new_range=old_pos_to_new_range,
+    )
 
 
 def ingest_file(
