@@ -4,7 +4,7 @@ import math
 import re
 from dataclasses import dataclass, field
 
-from onechapter.ingest import art_of_war, gosudar, tarasov
+from onechapter.ingest import art_of_war, gosudar, meditations, seneca, tarasov
 from onechapter.ingest.extract import (
     MAX_METADATA_CHARS,
     ExtractedBook,
@@ -377,6 +377,43 @@ def split_extracted(
     ):
         result = split_art_of_war(book)
         if len(result.chapters) >= 10:
+            return _enforce_max_chapters(
+                split_long_chapters(result, max_chapter_chars=max_chapter_chars)
+            )
+    if meditations.looks_like_meditations(
+        book.filename,
+        book.text,
+        title=book.title,
+        author=book.author,
+    ):
+        result = split_meditations(book)
+        if len(result.chapters) >= 12:
+            # Meditations already groups atomic entries into ~2,000-char daily units;
+            # keep single-message entries like Book I #16 (3,778 chars) intact by default.
+            effective_max = (
+                max(max_chapter_chars, meditations.ATOMIC_ENTRY_MAX_CHARS)
+                if max_chapter_chars == MAX_DAILY_CHAPTER_CHARS
+                else max_chapter_chars
+            )
+            return _enforce_max_chapters(
+                split_long_chapters(result, max_chapter_chars=effective_max)
+            )
+    if seneca.looks_like_seneca(
+        book.filename,
+        book.text,
+        title=book.title,
+        author=book.author,
+    ):
+        result = split_seneca(book)
+        if len(result.chapters) >= 20:
+            if max_chapter_chars == MAX_DAILY_CHAPTER_CHARS:
+                return _enforce_max_chapters(
+                    split_long_chapters(
+                        result,
+                        max_chapter_chars=seneca.MAX_DAILY_CHARS,
+                        max_part_chars=seneca.MAX_SPLIT_PART_CHARS,
+                    )
+                )
             return _enforce_max_chapters(
                 split_long_chapters(result, max_chapter_chars=max_chapter_chars)
             )
@@ -759,6 +796,239 @@ def split_art_of_war(book: ExtractedBook) -> SplitResult:
         skipped=skipped,
         language="ru",
         slug=art_of_war.CANONICAL_SLUG,
+    )
+
+
+def split_meditations(book: ExtractedBook) -> SplitResult:
+    text = paragraphize(book.text)
+    lines = text.split("\n")
+    skipped: list[str] = []
+
+    raw_candidates: list[tuple[int, int, str, str]] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        parsed = meditations.parse_book_heading(stripped)
+        if parsed:
+            bnum, roman, canon_part = parsed
+            raw_candidates.append((idx, bnum, roman, canon_part))
+
+    valid_books: list[tuple[int, int, int, str, str]] = []
+    for c_i, (head_line, bnum, roman, canon_part) in enumerate(raw_candidates):
+        body_start = head_line + 1
+        next_head = (
+            raw_candidates[c_i + 1][0]
+            if c_i + 1 < len(raw_candidates)
+            else _find_back_matter_line(lines, body_start, meditations.SKIP_AFTER_TITLES)
+        )
+        probe_body = paragraphize("\n".join(lines[body_start:next_head]))
+        if word_count(probe_body) < 25 or _looks_like_toc(probe_body):
+            continue
+        valid_books.append((head_line, body_start, bnum, roman, canon_part))
+
+    candidates_by_num: dict[int, list[tuple[int, int, int, str, str]]] = {}
+    for entry in valid_books:
+        candidates_by_num.setdefault(entry[2], []).append(entry)
+
+    ordered_books: list[tuple[int, int, int, str, str]] = []
+    cursor_line = -1
+    for bnum, roman, canon_part, _tokens in meditations.BOOK_DEFS:
+        options = [e for e in candidates_by_num.get(bnum, []) if e[0] > cursor_line]
+        if not options:
+            skipped.append(canon_part)
+            continue
+        chosen = options[0]
+        ordered_books.append(chosen)
+        cursor_line = chosen[0]
+
+    chapters: list[ChapterDraft] = []
+    if ordered_books:
+        last_body_start = ordered_books[-1][1]
+        back_cutoff = _find_back_matter_line(
+            lines, last_body_start, meditations.SKIP_AFTER_TITLES
+        )
+
+        for b_i, (_head_line, body_start, _bnum, roman, canon_part) in enumerate(
+            ordered_books
+        ):
+            book_end = (
+                ordered_books[b_i + 1][0]
+                if b_i + 1 < len(ordered_books)
+                else back_cutoff
+            )
+            book_lines = [l.strip() for l in lines[body_start:book_end] if l.strip()]
+
+            epigraph_lines: list[str] = []
+            raw_entries: list[tuple[int, int, list[str]]] = []
+            for cl in book_lines:
+                m_comb = meditations.COMBINED_ENTRY_RE.match(cl)
+                if m_comb:
+                    s_num, e_num = int(m_comb.group(1)), int(m_comb.group(2))
+                    raw_entries.append((s_num, e_num, [cl]))
+                    continue
+                m_single = meditations.ENTRY_START_RE.match(cl)
+                if m_single:
+                    num = int(m_single.group(1))
+                    raw_entries.append((num, num, [cl]))
+                    continue
+                if not raw_entries:
+                    epigraph_lines.append(cl)
+                else:
+                    raw_entries[-1][2].append(cl)
+
+            formatted_entries: list[tuple[int, int, str]] = []
+            for s_num, e_num, paras in raw_entries:
+                formatted = meditations.format_entry_paragraphs(paras, strip_note_refs=True)
+                if formatted:
+                    formatted_entries.append((s_num, e_num, formatted))
+
+            if not formatted_entries:
+                fallback_body = meditations.format_entry_paragraphs(
+                    book_lines, strip_note_refs=True
+                )
+                if word_count(fallback_body) >= MIN_CHAPTER_WORDS:
+                    chapters.append(
+                        ChapterDraft(
+                            index=len(chapters),
+                            title=_clamp(f"Книга {roman}", canon_part),
+                            body=fallback_body,
+                            part=_clamp_opt(canon_part),
+                            source="meditations_ru",
+                        )
+                    )
+                continue
+
+            if epigraph_lines:
+                epigraph = meditations.format_entry_paragraphs(
+                    epigraph_lines, strip_note_refs=True
+                )
+                if epigraph:
+                    s0, e0, body0 = formatted_entries[0]
+                    formatted_entries[0] = (s0, e0, f"{epigraph}\n\n{body0}")
+
+            groups = meditations.partition_entries_balanced(
+                formatted_entries,
+                max_chars=meditations.MAX_GROUP_CHARS,
+                target_chars=meditations.TARGET_DAILY_CHARS,
+            )
+            for grp in groups:
+                first_n = grp[0][0]
+                last_n = grp[-1][1]
+                title = meditations.format_group_title(roman, first_n, last_n)
+                body = "\n\n".join(item[2] for item in grp)
+                if word_count(body) < MIN_CHAPTER_WORDS:
+                    skipped.append(f"{title} (too short)")
+                    continue
+                chapters.append(
+                    ChapterDraft(
+                        index=len(chapters),
+                        title=_clamp(title, f"Книга {roman}"),
+                        body=body,
+                        part=_clamp_opt(canon_part),
+                        source="meditations_ru",
+                    )
+                )
+
+    return SplitResult(
+        title=_clamp(meditations.CANONICAL_TITLE, "Размышления"),
+        author=_clamp_opt(meditations.CANONICAL_AUTHOR),
+        profile="meditations",
+        chapters=chapters,
+        skipped=skipped,
+        language="ru",
+        slug=meditations.CANONICAL_SLUG,
+    )
+
+
+def split_seneca(book: ExtractedBook) -> SplitResult:
+    text = paragraphize(book.text)
+    lines = text.split("\n")
+    skipped: list[str] = []
+
+    raw_candidates: list[tuple[int, int]] = []
+    for idx, line in enumerate(lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        m = seneca.LETTER_HEADING_RE.match(stripped)
+        if not m:
+            continue
+        num = seneca.parse_letter_number(m.group(1))
+        if num is not None:
+            raw_candidates.append((idx, num))
+
+    valid_letters: list[tuple[int, int, int]] = []
+    for c_i, (head_line, num) in enumerate(raw_candidates):
+        body_start = head_line + 1
+        next_head = (
+            raw_candidates[c_i + 1][0]
+            if c_i + 1 < len(raw_candidates)
+            else _find_back_matter_line(lines, body_start, seneca.SKIP_AFTER_TITLES)
+        )
+        probe_body = paragraphize("\n".join(lines[body_start:next_head]))
+        if word_count(probe_body) < 25 or _looks_like_toc(probe_body):
+            continue
+        valid_letters.append((head_line, body_start, num))
+
+    candidates_by_num: dict[int, list[tuple[int, int, int]]] = {}
+    for entry in valid_letters:
+        candidates_by_num.setdefault(entry[2], []).append(entry)
+
+    ordered_entries: list[tuple[int, int, int]] = []
+    cursor_line = -1
+    for num in seneca.LETTER_NUMBERS:
+        options = [e for e in candidates_by_num.get(num, []) if e[0] > cursor_line]
+        if not options:
+            skipped.append(f"Письмо {num}")
+            continue
+        chosen = options[0]
+        ordered_entries.append(chosen)
+        cursor_line = chosen[0]
+
+    chapters: list[ChapterDraft] = []
+    if ordered_entries:
+        last_body_start = ordered_entries[-1][1]
+        back_cutoff = _find_back_matter_line(
+            lines, last_body_start, seneca.SKIP_AFTER_TITLES
+        )
+
+        for e_i, (_head_line, body_start, num) in enumerate(ordered_entries):
+            ch_end = (
+                ordered_entries[e_i + 1][0]
+                if e_i + 1 < len(ordered_entries)
+                else back_cutoff
+            )
+            body = seneca.clean_letter_body(
+                "\n".join(lines[body_start:ch_end]),
+                letter_num=num,
+                strip_note_refs=True,
+                paragraphize_sections=True,
+                strip_section_numbers=True,
+            )
+            if word_count(body) < 25:
+                skipped.append(f"Письмо {num} (too short)")
+                continue
+            title = seneca.format_letter_title(num)
+            part = seneca.book_part_for_letter(num)
+            chapters.append(
+                ChapterDraft(
+                    index=len(chapters),
+                    title=_clamp(title, f"Письмо {num}"),
+                    body=body,
+                    part=_clamp_opt(part),
+                    source="seneca_ru",
+                )
+            )
+
+    return SplitResult(
+        title=_clamp(seneca.CANONICAL_TITLE, "Нравственные письма к Луцилию"),
+        author=_clamp_opt(seneca.CANONICAL_AUTHOR),
+        profile="seneca",
+        chapters=chapters,
+        skipped=skipped,
+        language="ru",
+        slug=seneca.CANONICAL_SLUG,
     )
 
 
